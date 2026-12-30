@@ -1,104 +1,92 @@
 #!/usr/bin/env python3
-"""Northstar Options Calm -- sandbox entrypoint.
+"""Sandbox entrypoint for the Northstar Options Calm make.fun entry.
 
-The race harness runs this file and expects the signed predicted.gg agent
-binding (PREDICTED.json, sitting next to this script) to show up in the
-sandbox output directory. That is all this file does: read one local JSON
-document and publish a copy of it. It places no orders, signs nothing,
-and makes no network calls.
+Validates PREDICTED.json (the predicted.gg bind receipt) with the same
+checks node/bind.mjs applies, then copies it byte-for-byte to
+/output/PREDICTED.json via a temp file + rename, so a reader never sees a
+partial receipt. Nothing else this program writes is scored.
+
+Checks, all required:
+  - file is valid UTF-8 JSON and at most 16,384 bytes
+  - "handle" is a non-empty string
+  - "order.client_order_id" is a bind nonce: mf1:<40 lowercase base32 chars>
+  - "receipt" carries a non-empty "signature" and an "agent_id"
+    (or a top-level "agent_id")
+
+Paths default to /bot/PREDICTED.json -> /output/PREDICTED.json and can be
+overridden with PREDICTED_SRC / PREDICTED_DST for local testing.
 """
 
-import hashlib
 import json
 import os
+import re
 import sys
-import tempfile
-from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+MAX_BYTES = 16_384
+BIND_NONCE = re.compile(r"^mf1:[a-z2-7]{40}$")
+
+SRC = os.environ.get("PREDICTED_SRC", "/bot/PREDICTED.json")
+DST = os.environ.get("PREDICTED_DST", "/output/PREDICTED.json")
 
 
-def locate_binding() -> Path:
-    """The binding lives beside this entrypoint in the repo checkout."""
-    return Path(__file__).resolve().parent / "PREDICTED.json"
+def fail(message):
+    print(f"[main] invalid receipt: {message}", file=sys.stderr)
+    raise SystemExit(1)
 
 
-def output_dir() -> Path:
-    """Sandbox output dir; overridable for local testing."""
-    if len(sys.argv) > 1:
-        return Path(sys.argv[1])
-    return Path(os.environ.get("OUTPUT_DIR", "/output"))
-
-
-def validate(binding) -> list:
-    """Collect problems with a binding; empty list means it is usable.
-
-    A binding is only worth publishing if it actually carries the signed
-    receipt that ties this repo to the predicted.gg agent, plus the order
-    the receipt refers to.
-    """
-    problems = []
-    if not isinstance(binding, dict):
-        return ["binding is not a JSON object"]
-    receipt = binding.get("receipt")
-    if not isinstance(receipt, dict):
-        problems.append("missing receipt object")
-    else:
-        for field in ("agent_id", "order_id", "signature", "commitment"):
-            if not receipt.get(field):
-                problems.append(f"receipt missing {field}")
-    order = binding.get("order")
+def validate(doc):
+    if not isinstance(doc, dict):
+        fail("top level must be a JSON object")
+    handle = doc.get("handle")
+    if not isinstance(handle, str) or not handle.strip():
+        fail('missing or empty "handle"')
+    order = doc.get("order")
     if not isinstance(order, dict):
-        problems.append("missing order object")
-    else:
-        for field in ("id", "agent_id", "symbol"):
-            if not order.get(field):
-                problems.append(f"order missing {field}")
-        if isinstance(receipt, dict) and receipt.get("order_id") and order.get("id"):
-            if receipt["order_id"] != order["id"]:
-                problems.append("receipt order_id does not match order id")
-    return problems
+        fail('missing or invalid "order" object')
+    nonce = order.get("client_order_id")
+    if not isinstance(nonce, str) or not BIND_NONCE.match(nonce):
+        fail('"order.client_order_id" must be mf1:<40 lowercase base32 chars>')
+    receipt = doc.get("receipt")
+    if not isinstance(receipt, dict):
+        fail('missing or invalid "receipt" object')
+    signature = receipt.get("signature")
+    if not isinstance(signature, str) or not signature.strip():
+        fail('missing or empty "receipt.signature"')
+    agent_id = receipt.get("agent_id", doc.get("agent_id"))
+    if not isinstance(agent_id, str) or not agent_id.strip():
+        fail('missing or empty "receipt.agent_id" (or top-level "agent_id")')
+    return handle, agent_id, nonce
 
 
-def main() -> int:
-    source = locate_binding()
-    if not source.is_file():
-        print(f"binding missing: {source}", file=sys.stderr)
-        return 1
+def publish(raw, dest):
+    directory = os.path.dirname(dest)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = f"{dest}.tmp-{os.getpid()}"
+    with open(tmp, "wb") as fh:
+        fh.write(raw)
+    os.replace(tmp, dest)
 
-    with source.open("r", encoding="utf-8") as fh:
-        binding = json.load(fh)
 
-    problems = validate(binding)
-    if problems:
-        for problem in problems:
-            print(f"invalid binding: {problem}", file=sys.stderr)
-        return 2
-
-    dest_dir = output_dir()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / "PREDICTED.json"
-    # Write to a temp file in the same directory and rename, so a reader
-    # never sees a half-written binding.
-    payload = (json.dumps(binding, indent=2) + "\n").encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()[:16]
-    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=".PREDICTED.", suffix=".tmp")
+def main():
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-        os.replace(tmp_name, dest)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-    handle = binding.get("handle", "?")
-    order = binding.get("order", {}) or {}
-    print(f"published PREDICTED.json for {handle}: "
-          f"order {order.get('id', '?')} ({order.get('symbol', '?')}) "
-          f"-> {dest} sha256:{digest}")
-    return 0
+        with open(SRC, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        fail(f"cannot read {SRC}: {exc}")
+    if len(raw) > MAX_BYTES:
+        fail(f"PREDICTED.json is {len(raw)} bytes, over the {MAX_BYTES} byte cap")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        fail(f"not valid JSON: {exc}")
+    handle, agent_id, nonce = validate(doc)
+    print(f"[main] receipt ok: handle={handle} agent_id={agent_id} nonce={nonce}")
+    publish(raw, DST)
+    print(f"[main] published {SRC} -> {DST} ({len(raw)} bytes)")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
